@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pama1234 <pama1234@163.com>
+Date: Sun, 5 Oct 2025 16:35:16 +0800
+Subject: [PATCH] log region bounds/thread (opt-in) and optional JSONL export
+
+
+diff --git a/io/papermc/paper/threadedregions/TickRegionScheduler.java b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+index fa6b8d756195c1b430cc11214a901bd42eebc98d..0c772aa9a4515622eecfc99e65525eca612939fa 100644
+--- a/io/papermc/paper/threadedregions/TickRegionScheduler.java
++++ b/io/papermc/paper/threadedregions/TickRegionScheduler.java
+@@ -17,11 +17,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.function.BooleanSupplier;
+ 
++import ca.spottedleaf.moonrise.common.util.CoordinateUtils;
++import it.unimi.dsi.fastutil.longs.LongArrayList;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.nio.file.StandardOpenOption;
++import java.util.Locale;
++
+ public final class TickRegionScheduler {
+ 
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final ThreadMXBean THREAD_MX_BEAN = ManagementFactory.getThreadMXBean();
+     private static final boolean MEASURE_CPU_TIME;
++
++    // --- MultiFolia observe toggles (opt-in by JVM system properties) ---
++    // Enable/disable
++    private static final boolean MF_OBS_ENABLED = Boolean.getBoolean("mf.obs");
++    // Log every N ticks of a region (default 200)
++    private static final int MF_OBS_INTERVAL = Math.max(1, Integer.getInteger("mf.obs.interval", 200));
++    // Also write JSONL snapshot
++    private static final boolean MF_OBS_JSON = Boolean.getBoolean("mf.obs.json");
++    // Console logging enabled (default true)
++    private static final boolean MF_OBS_STDOUT = !"false".equalsIgnoreCase(System.getProperty("mf.obs.stdout", "true"));
++    // JSONL path (default debug/regions-observe.jsonl)
++    private static final Path MF_OBS_FILE = Paths.get(System.getProperty("mf.obs.file", "debug/regions-observe.jsonl"));
++    // File write lock
++    private static final Object MF_OBS_LOCK = new Object();
++
+     static {
+         MEASURE_CPU_TIME = THREAD_MX_BEAN.isThreadCpuTimeSupported();
+         if (MEASURE_CPU_TIME) {
+@@ -326,9 +350,9 @@ public final class TickRegionScheduler {
+ 
+             synchronized (this) {
+                 this.currentTickData = new TickTime(
+-                    SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, tickStart, cpuStart,
+-                    SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, MEASURE_CPU_TIME,
+-                    false
++                        SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, tickStart, cpuStart,
++                        SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, MEASURE_CPU_TIME,
++                        false
+                 );
+                 this.currentTickingThread = Thread.currentThread();
+             }
+@@ -350,8 +374,8 @@ public final class TickRegionScheduler {
+                 final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getCurrentThreadCpuTime() : 0L;
+ 
+                 final TickTime time = new TickTime(
+-                    SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET,
+-                    tickStart, cpuStart, tickEnd, cpuEnd, MEASURE_CPU_TIME, false
++                        SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET,
++                        tickStart, cpuStart, tickEnd, cpuEnd, MEASURE_CPU_TIME, false
+                 );
+ 
+                 this.addTickTime(time);
+@@ -378,6 +402,9 @@ public final class TickRegionScheduler {
+             // use max(), don't assume that tickStart >= scheduledStart
+             final int tickCount = Math.max(1, this.tickSchedule.getPeriodsAhead(TIME_BETWEEN_TICKS, tickStart));
+ 
++            // MultiFolia: region observe (lightweight; interval-gated; no logic change)
++            this.mfEmitObserve(this.currentTick);
++
+             if (!this.tryMarkTicking()) {
+                 if (!this.cancelled.get()) {
+                     throw new IllegalStateException("Scheduled region should be acquirable");
+@@ -404,9 +431,9 @@ public final class TickRegionScheduler {
+ 
+             synchronized (this) {
+                 this.currentTickData = new TickTime(
+-                    lastTickStart, scheduledStart, tickStart, cpuStart,
+-                    SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, MEASURE_CPU_TIME,
+-                    true
++                        lastTickStart, scheduledStart, tickStart, cpuStart,
++                        SchedulerThreadPool.DEADLINE_NOT_SET, SchedulerThreadPool.DEADLINE_NOT_SET, MEASURE_CPU_TIME,
++                        true
+                 );
+                 this.currentTickingThread = Thread.currentThread();
+             }
+@@ -432,7 +459,7 @@ public final class TickRegionScheduler {
+                 this.setScheduledStart(TimeUtil.getGreatestTime(tickEnd, this.tickSchedule.getDeadline(TIME_BETWEEN_TICKS)));
+ 
+                 final TickTime time = new TickTime(
+-                    lastTickStart, scheduledStart, tickStart, cpuStart, tickEnd, cpuEnd, MEASURE_CPU_TIME, true
++                        lastTickStart, scheduledStart, tickStart, cpuStart, tickEnd, cpuEnd, MEASURE_CPU_TIME, true
+                 );
+ 
+                 this.addTickTime(time);
+@@ -470,10 +497,10 @@ public final class TickRegionScheduler {
+             final long cpuEnd = MEASURE_CPU_TIME ? THREAD_MX_BEAN.getThreadCpuTime(this.currentTickingThread.threadId()) : 0L;
+ 
+             return new TickTime(
+-                currentTickData.previousTickStart(), currentTickData.scheduledTickStart(),
+-                currentTickData.tickStart(), currentTickData.tickStartCPU(),
+-                tickEnd, cpuEnd,
+-                MEASURE_CPU_TIME, currentTickData.isTickExecution()
++                    currentTickData.previousTickStart(), currentTickData.scheduledTickStart(),
++                    currentTickData.tickStart(), currentTickData.tickStartCPU(),
++                    tickEnd, cpuEnd,
++                    MEASURE_CPU_TIME, currentTickData.isTickExecution()
+             );
+         }
+ 
+@@ -524,18 +551,128 @@ public final class TickRegionScheduler {
+         protected final void setCurrentTick(final long value) {
+             this.currentTick = value;
+         }
++
++        /** Emit one observe record (region bounds + thread + world + center) */
++        private void mfEmitObserve(final long currentTick) {
++            if (!MF_OBS_ENABLED) return;
++            // avoid hot path cost if interval not hit
++            if ((currentTick % MF_OBS_INTERVAL) != 0L) return;
++            if (this.region == null) return;
++
++            final TickRegions.TickRegionData data = this.region;
++            final ThreadedRegionizer.ThreadedRegion<TickRegions.TickRegionData, TickRegions.TickRegionSectionData> reg = data.region;
++            if (reg == null) return;
++
++            // center chunk
++            final ChunkPos center = reg.getCenterChunk();
++
++            // compute bounds from owned sections
++            final int shift = data.region.regioniser.sectionChunkShift;       // section -> chunk shift
++            final int sectionSize = 1 << shift;                        // chunks per section in one axis
++            final LongArrayList sections = reg.getOwnedSections();     // keys are chunk-based section keys
++
++            int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
++            int maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
++
++            if (sections != null && !sections.isEmpty()) {
++                for (int i = 0, len = sections.size(); i < len; ++i) {
++                    final long key = sections.getLong(i);
++                    final int sx = CoordinateUtils.getChunkX(key);
++                    final int sz = CoordinateUtils.getChunkZ(key);
++                    if (sx < minX) minX = sx;
++                    if (sz < minZ) minZ = sz;
++                    final int ex = sx + sectionSize - 1;
++                    final int ez = sz + sectionSize - 1;
++                    if (ex > maxX) maxX = ex;
++                    if (ez > maxZ) maxZ = ez;
++                }
++            } else {
++                // fallback to center if something odd happens (should be rare)
++                minX = maxX = center == null ? 0 : center.x;
++                minZ = maxZ = center == null ? 0 : center.z;
++            }
++
++            final ServerLevel world = data.world;
++            final String worldName = world == null || world.getWorld() == null
++                    ? "null" : world.getWorld().getName();
++            final long regionId = data.id;
++            final String threadName = Thread.currentThread().getName();
++            final long ts = System.currentTimeMillis();
++
++            // human-friendly line
++            final String pretty = String.format(Locale.ROOT,
++                    "[MF-OBS] ts=%d tick=%d region=%d world=%s thread=\"%s\" center=[%d,%d] bounds={min=[%d,%d], max=[%d,%d]}",
++                    ts, currentTick, regionId, worldName, threadName,
++                    center == null ? 0 : center.x, center == null ? 0 : center.z,
++                    minX, minZ, maxX, maxZ);
++
++            if (MF_OBS_STDOUT) {
++                LOGGER.info(pretty);
++            }
++
++            if (MF_OBS_JSON) {
++                final String json = new StringBuilder(192)
++                        .append('{')
++                        .append("\"ts\":").append(ts).append(',')
++                        .append("\"tick\":").append(currentTick).append(',')
++                        .append("\"region\":").append(regionId).append(',')
++                        .append("\"world\":").append('"').append(escape(worldName)).append('"').append(',')
++                        .append("\"thread\":").append('"').append(escape(threadName)).append('"').append(',')
++                        .append("\"center\":{")
++                        .append("\"x\":").append(center == null ? 0 : center.x).append(',')
++                        .append("\"z\":").append(center == null ? 0 : center.z).append("},")
++                        .append("\"bounds\":{")
++                        .append("\"minX\":").append(minX).append(',')
++                        .append("\"minZ\":").append(minZ).append(',')
++                        .append("\"maxX\":").append(maxX).append(',')
++                        .append("\"maxZ\":").append(maxZ).append("}")
++                        .append('}')
++                        .append('\n')
++                        .toString();
++                try {
++                    synchronized (MF_OBS_LOCK) {
++                        final Path p = MF_OBS_FILE;
++                        if (p.getParent() != null) {
++                            Files.createDirectories(p.getParent());
++                        }
++                        Files.write(p, json.getBytes(StandardCharsets.UTF_8),
++                                StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
++                    }
++                } catch (final Throwable t) {
++                    LOGGER.warn("[MF-OBS] failed to append JSONL: {}", MF_OBS_FILE, t);
++                }
++            }
++        }
++
++        private static String escape(final String in) {
++            if (in == null) return "null";
++            // cheap JSON string escaper for ASCII
++            final StringBuilder sb = new StringBuilder(in.length() + 8);
++            for (int i = 0; i < in.length(); ++i) {
++                final char c = in.charAt(i);
++                switch (c) {
++                    case '\\': sb.append("\\\\"); break;
++                    case '"': sb.append("\\\""); break;
++                    case '\n': sb.append("\\n"); break;
++                    case '\r': sb.append("\\r"); break;
++                    case '\t': sb.append("\\t"); break;
++                    default: sb.append(c);
++                }
++            }
++            return sb.toString();
++        }
+     }
+ 
+     // All time units are in nanoseconds.
+     public static final record TickTime(
+-        long previousTickStart,
+-        long scheduledTickStart,
+-        long tickStart,
+-        long tickStartCPU,
+-        long tickEnd,
+-        long tickEndCPU,
+-        boolean supportCPUTime,
+-        boolean isTickExecution
++            long previousTickStart,
++            long scheduledTickStart,
++            long tickStart,
++            long tickStartCPU,
++            long tickEnd,
++            long tickEndCPU,
++            boolean supportCPUTime,
++            boolean isTickExecution
+     ) {
+         /**
+          * The difference between the start tick time and the scheduled start tick time. This value is
